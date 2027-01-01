@@ -1,0 +1,944 @@
+{
+  "config_version": "1.2.0",
+  "schema_version": 1,
+  "runtime_defaults": {
+    "max_pages": 2000,
+    "count_tolerance": {
+      "abs": 2,
+      "pct": 0.005
+    },
+    "mass_drop_threshold": 0.3,
+    "type1": {
+      "inversion_tolerance": 0
+    },
+    "type2": {
+      "k_store": 20,
+      "k_stop": 3
+    },
+    "persist_chunk_rows": 2000,
+    "last_seen_granularity_s": 21600,
+    "host_limit_defaults": {
+      "max_parallel_requests": 2,
+      "minimum_request_interval_ms": 1000,
+      "requests_per_minute": 30
+    },
+    "description_concurrency": 3,
+    "page_cache_ttl_s": 604800,
+    "max_listing_bytes": 5000000,
+    "max_description_bytes": 2000000,
+    "max_redirects": 5,
+    "robots_cache_ttl_s": 86400,
+    "http_retries": 2,
+    "onboarding": {
+      "sorting_samples": 3,
+      "sorting_sample_gap_s": 600,
+      "page_size_candidates": [
+        10,
+        20,
+        50,
+        100,
+        250,
+        500
+      ],
+      "validation_listing_pages": 3,
+      "validation_descriptions": 5,
+      "required_field_ratio": 0.95
+    }
+  },
+  "methods": {
+    "public_api": {
+      "listing": {
+        "format": "json"
+      },
+      "description": {
+        "format": "json"
+      }
+    },
+    "http_json": {
+      "listing": {
+        "format": "json"
+      },
+      "description": {
+        "format": "json"
+      }
+    },
+    "http_html": {
+      "listing": {
+        "format": "html"
+      },
+      "description": {
+        "format": "html"
+      }
+    },
+    "json_ld": {
+      "listing": {
+        "format": "json_ld"
+      },
+      "description": {
+        "source": "listing"
+      }
+    },
+    "browser": {
+      "requires_browser": true
+    }
+  },
+  "strategies": {
+    "type1": {
+      "name": "SortedDatedScan"
+    },
+    "type2": {
+      "name": "SortedUndatedScan"
+    },
+    "type3": {
+      "name": "FullSetScan"
+    },
+    "type4": {
+      "name": "IncrementalSyncScan"
+    }
+  },
+  "pagination": {
+    "page_number": {
+      "page_param": "page",
+      "start_page": 1
+    },
+    "offset_limit": {
+      "offset_param": "offset",
+      "limit_param": "limit"
+    },
+    "cursor": {
+      "cursor_param": "cursor"
+    },
+    "next_link": {},
+    "load_more": {},
+    "infinite_scroll": {}
+  },
+  "platforms": {
+    "greenhouse": {
+      "documented": true
+    },
+    "lever": {
+      "documented": true
+    },
+    "smartrecruiters": {
+      "documented": true
+    },
+    "workday": {
+      "documented": false
+    },
+    "oracle_recruiting": {
+      "documented": false
+    },
+    "generic_html": {
+      "documented": true
+    },
+    "generic_json": {
+      "documented": true
+    }
+  },
+  "url_normalization": {
+    "tracking_param_denylist": [
+      "utm_*",
+      "gclid",
+      "fbclid",
+      "mc_*",
+      "ref",
+      "source",
+      "_hsenc",
+      "_hsmi",
+      "trk",
+      "trackingid"
+    ]
+  },
+  "browser_actions_allowed": [
+    "goto",
+    "wait_for_selector",
+    "click",
+    "scroll_until",
+    "select_option",
+    "extract"
+  ],
+  "definitions": {
+    "source_config": {
+      "$defs": {
+        "BrowserAction": {
+          "additionalProperties": false,
+          "description": "One declarative browser action (design.md section 8). No script text is ever evaluated.",
+          "properties": {
+            "action": {
+              "enum": [
+                "goto",
+                "wait_for_selector",
+                "click",
+                "scroll_until",
+                "select_option",
+                "extract"
+              ],
+              "title": "Action",
+              "type": "string"
+            },
+            "selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Selector"
+            },
+            "url": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Url"
+            },
+            "value": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Value"
+            },
+            "timeout_ms": {
+              "default": 10000,
+              "maximum": 60000,
+              "minimum": 100,
+              "title": "Timeout Ms",
+              "type": "integer"
+            },
+            "max_iterations": {
+              "default": 20,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Max Iterations",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "title": "BrowserAction",
+          "type": "object"
+        },
+        "BrowserConfig": {
+          "additionalProperties": false,
+          "description": "How the Type 5 browser fetcher renders a Source (design.md section 8, Requirement 16).",
+          "properties": {
+            "actions": {
+              "items": {
+                "$ref": "#/$defs/BrowserAction"
+              },
+              "title": "Actions",
+              "type": "array"
+            },
+            "ready_selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Ready Selector"
+            },
+            "next_button_selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Next Button Selector"
+            },
+            "load_more_selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Load More Selector"
+            },
+            "end_selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "End Selector"
+            },
+            "max_iterations": {
+              "default": 200,
+              "maximum": 2000,
+              "minimum": 1,
+              "title": "Max Iterations",
+              "type": "integer"
+            },
+            "settle_ms": {
+              "default": 300,
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Settle Ms",
+              "type": "integer"
+            },
+            "render_descriptions": {
+              "default": false,
+              "title": "Render Descriptions",
+              "type": "boolean"
+            },
+            "description_ready_selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Description Ready Selector"
+            },
+            "allowed_resource_types": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Allowed Resource Types",
+              "type": "array"
+            },
+            "blocked_hosts": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Blocked Hosts",
+              "type": "array"
+            },
+            "navigation_timeout_ms": {
+              "default": 30000,
+              "maximum": 120000,
+              "minimum": 1000,
+              "title": "Navigation Timeout Ms",
+              "type": "integer"
+            }
+          },
+          "title": "BrowserConfig",
+          "type": "object"
+        },
+        "DescriptionConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "default": "page",
+              "enum": [
+                "page",
+                "listing"
+              ],
+              "title": "Source",
+              "type": "string"
+            },
+            "url_field": {
+              "default": "url",
+              "title": "Url Field",
+              "type": "string"
+            },
+            "url_template": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Url Template"
+            },
+            "format": {
+              "default": "html",
+              "enum": [
+                "html",
+                "json",
+                "json_ld"
+              ],
+              "title": "Format",
+              "type": "string"
+            },
+            "selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Selector"
+            },
+            "path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Path"
+            }
+          },
+          "title": "DescriptionConfig",
+          "type": "object"
+        },
+        "FieldMap": {
+          "additionalProperties": false,
+          "description": "Where a listing field comes from: a JSON path, or a CSS selector and attribute for HTML. ``transform``\nturns a platform's value into the engine's form: HTML-escaped markup, or epoch timestamps.",
+          "properties": {
+            "path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Path"
+            },
+            "css": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Css"
+            },
+            "attr": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Attr"
+            },
+            "transform": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "html_unescape",
+                    "epoch_ms",
+                    "epoch_s"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Transform"
+            }
+          },
+          "title": "FieldMap",
+          "type": "object"
+        },
+        "IdentityConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "url_param_allowlist": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Url Param Allowlist",
+              "type": "array"
+            },
+            "fingerprint_fields": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Fingerprint Fields",
+              "type": "array"
+            },
+            "platform": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Platform"
+            }
+          },
+          "title": "IdentityConfig",
+          "type": "object"
+        },
+        "ListingConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "title": "Url",
+              "type": "string"
+            },
+            "format": {
+              "enum": [
+                "json",
+                "html",
+                "json_ld"
+              ],
+              "title": "Format",
+              "type": "string"
+            },
+            "method": {
+              "default": "GET",
+              "enum": [
+                "GET",
+                "POST"
+              ],
+              "title": "Method",
+              "type": "string"
+            },
+            "body": {
+              "anyOf": [
+                {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Body"
+            },
+            "items_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Items Path"
+            },
+            "item_selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Item Selector"
+            },
+            "total_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Total Path"
+            },
+            "total_selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Total Selector"
+            },
+            "fields": {
+              "additionalProperties": {
+                "$ref": "#/$defs/FieldMap"
+              },
+              "title": "Fields",
+              "type": "object"
+            },
+            "query": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "title": "Query",
+              "type": "object"
+            }
+          },
+          "required": [
+            "url",
+            "format",
+            "fields"
+          ],
+          "title": "ListingConfig",
+          "type": "object"
+        },
+        "PaginationConfig": {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "default": "none",
+              "enum": [
+                "page_number",
+                "offset_limit",
+                "cursor",
+                "next_link",
+                "load_more",
+                "infinite_scroll",
+                "none"
+              ],
+              "title": "Type",
+              "type": "string"
+            },
+            "page_param": {
+              "default": "page",
+              "title": "Page Param",
+              "type": "string"
+            },
+            "start_page": {
+              "default": 1,
+              "minimum": 0,
+              "title": "Start Page",
+              "type": "integer"
+            },
+            "offset_param": {
+              "default": "offset",
+              "title": "Offset Param",
+              "type": "string"
+            },
+            "limit_param": {
+              "default": "limit",
+              "title": "Limit Param",
+              "type": "string"
+            },
+            "page_size_param": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Page Size Param"
+            },
+            "page_size": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Page Size"
+            },
+            "max_permitted_page_size": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Max Permitted Page Size"
+            },
+            "cursor_param": {
+              "default": "cursor",
+              "title": "Cursor Param",
+              "type": "string"
+            },
+            "next_cursor_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Next Cursor Path"
+            },
+            "next_link_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Next Link Path"
+            },
+            "next_link_selector": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Next Link Selector"
+            },
+            "concurrency": {
+              "default": 3,
+              "maximum": 10,
+              "minimum": 1,
+              "title": "Concurrency",
+              "type": "integer"
+            },
+            "in_body": {
+              "default": false,
+              "title": "In Body",
+              "type": "boolean"
+            },
+            "template": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "title": "Template",
+              "type": "object"
+            }
+          },
+          "title": "PaginationConfig",
+          "type": "object"
+        },
+        "SyncConfig": {
+          "additionalProperties": false,
+          "description": "Type 4 incremental synchronization (design.md section 8, Requirement 15).\n\n``updated_since`` sends the time of the last successful synchronization minus ``overlap_s``; ``sync_token``\nsends the token the API returned at ``cursor_path`` on the last page of the previous synchronization. A\npagination cursor is a page reference and is never a synchronization cursor (Requirement 11.5).",
+          "properties": {
+            "kind": {
+              "enum": [
+                "updated_since",
+                "sync_token"
+              ],
+              "title": "Kind",
+              "type": "string"
+            },
+            "param": {
+              "title": "Param",
+              "type": "string"
+            },
+            "cursor_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cursor Path"
+            },
+            "overlap_s": {
+              "default": 600,
+              "minimum": 0,
+              "title": "Overlap S",
+              "type": "integer"
+            },
+            "deleted_path": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Deleted Path"
+            },
+            "closure_feed": {
+              "default": false,
+              "title": "Closure Feed",
+              "type": "boolean"
+            },
+            "verified_at": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Verified At"
+            }
+          },
+          "required": [
+            "kind",
+            "param"
+          ],
+          "title": "SyncConfig",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Effective extraction configuration of one Source (shared defaults plus Source overrides).",
+      "properties": {
+        "listing": {
+          "$ref": "#/$defs/ListingConfig"
+        },
+        "pagination": {
+          "$ref": "#/$defs/PaginationConfig"
+        },
+        "description": {
+          "$ref": "#/$defs/DescriptionConfig"
+        },
+        "identity": {
+          "$ref": "#/$defs/IdentityConfig"
+        },
+        "boilerplate": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Boilerplate",
+          "type": "array"
+        },
+        "scan_strategy": {
+          "anyOf": [
+            {
+              "maximum": 4,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scan Strategy"
+        },
+        "requires_browser": {
+          "default": false,
+          "title": "Requires Browser",
+          "type": "boolean"
+        },
+        "allow_duplicate_listings": {
+          "default": false,
+          "title": "Allow Duplicate Listings",
+          "type": "boolean"
+        },
+        "expected_total_tolerance": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Expected Total Tolerance"
+        },
+        "sort_field": {
+          "default": "posted_at",
+          "enum": [
+            "posted_at",
+            "updated_at"
+          ],
+          "title": "Sort Field",
+          "type": "string"
+        },
+        "adapter": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Adapter"
+        },
+        "sync": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SyncConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "browser": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BrowserConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "listing"
+      ],
+      "title": "SourceConfig",
+      "type": "object"
+    }
+  }
+}
