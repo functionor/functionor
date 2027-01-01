@@ -32,8 +32,8 @@ from sqlalchemy import text
 
 from app.agents.runtime import TaskContext
 from app.config.merge import SourceConfigError, effective_source_config
-from app.config.models import SourceConfig
 from app.config.system_config import load_system_config
+from app.config.models import SourceConfig
 from app.extraction.host_limiter import HostLimiter
 from app.extraction.http import AccessContext, FetchError, FetchStats, HttpFetcher
 from app.extraction.listing import ListingScanner
@@ -42,8 +42,8 @@ from app.extraction.parsing import StructuralError, parse_description, render_te
 from app.intelligence.change import (
     classify_described,
     identity_drift,
+    modification_signal,
     observed_updated_at,
-    read_reason,
     timestamp_newer,
 )
 from app.intelligence.fingerprints import content_hash, description_hash, normalize_description
@@ -55,7 +55,6 @@ from app.intelligence.identity import (
     load_memberships,
     load_similar_candidates,
     match,
-    review_ids,
 )
 from app.intelligence.lifecycle import ReconcilePlan
 from app.onboarding.adapters import authorized as adapter_authorized
@@ -77,9 +76,12 @@ log = logging.getLogger(__name__)
 
 SCAN_TASK_TYPES = ("initial_full_extraction", "incremental_discovery", "complete_reconciliation",
                    "expiration_verification", "description_verification")
+                   "expiration_verification", "description_verification")
 THROTTLED = frozenset({"rate_limited", "domain_blocked"})
 TIME_BUDGET = "time_budget"
 PERMANENT_FETCH_ERRORS = frozenset({"access_denied", "blocked", "robots_disallowed"})
+# Review records get ids derived from the conflict, so a conflict seen by every scan is stored once.
+REVIEW_NAMESPACE = uuid.UUID("6f1c2a52-8e0b-4c7e-9a43-1f0d4b8e2c11")
 
 
 class ScanServices:
@@ -94,28 +96,6 @@ class Described:
     markup: str | None
     etag: str | None = None
     last_modified: str | None = None
-    not_modified: bool = False  # a 304 answer to a conditional request: the stored description still holds
-
-
-async def confirm_absences(fetcher: HttpFetcher, absent: list[Membership], access: AccessContext, defaults: Any,
-                           sample_size: int = 20) -> dict[str, Any]:
-    """The expiration verification of a suspect run (design.md section 9): read the detail pages of up to 20
-    absent jobs. The drop is confirmed when at least 80 percent of them are gone (404 or 410); otherwise the
-    listing is more likely broken, and no absence is applied."""
-    sample = [m for m in absent if m.canonical_job_url and m.status in ("active", "missing")][:sample_size]
-    gone, present, errors = 0, 0, 0
-    for member in sample:
-        try:
-            await fetcher.get(str(member.canonical_job_url), access=access, max_bytes=defaults.max_description_bytes)
-            present += 1
-        except FetchError as exc:
-            if exc.status in (404, 410):
-                gone += 1
-            else:
-                errors += 1
-    checked = gone + present
-    confirmed = bool(checked) and gone >= 0.8 * checked and errors <= len(sample) // 5
-    return {"sampled": len(sample), "gone": gone, "present": present, "errors": errors, "confirmed": confirmed}
 
 
 async def _load_source(ctx: TaskContext) -> tuple[dict[str, Any], Any]:
@@ -140,9 +120,8 @@ def select_targets(observations: list[Observation], config: SourceConfig, *, rea
     changed URL).
 
     New, linked and review listings always need their description. A matched listing needs it only
-    when a modification signal says it changed, when the listing itself carries the description, when
-    the run is an initial full extraction (``read_all``), which reads every description, or when an expired
-    job reappears: a reopened job keeps its version only if its description is unchanged (Requirement 23.6).
+    when a modification signal says it changed, when the listing itself carries the description, or when
+    the run is an initial full extraction (``read_all``), which reads every description.
     """
     targets: list[Observation] = []
     unchanged: list[Observation] = []
@@ -150,12 +129,7 @@ def select_targets(observations: list[Observation], config: SourceConfig, *, rea
     in_listing = config.description.source == "listing"
     for obs in observations:
         member = obs.membership
-        if obs.status != "matched" or member is None:
-            targets.append(obs)
-            continue
-        reason = read_reason(member, obs, in_listing=in_listing, read_all=read_all)
-        if reason is not None:
-            obs.evidence["signal"] = reason  # stored with a MODIFIED event and its snapshot (Requirement 26.2)
+        if obs.status != "matched" or member is None or in_listing or read_all or modification_signal(member, obs):
             targets.append(obs)
         elif ((member.source_updated_at is None and observed_updated_at(obs) is not None)
               or identity_drift(member, obs)):
@@ -163,88 +137,6 @@ def select_targets(observations: list[Observation], config: SourceConfig, *, rea
         else:
             unchanged.append(obs)
     return targets, unchanged, adopted
-
-
-WEEK_S = 7 * 86400
-IDENTITY_FIELDS = ("url", "external_job_id", "platform_job_id")
-
-
-def listings_well_formed(listed: list[dict[str, Any]], config: SourceConfig, ratio: float = 0.95) -> bool:
-    """The structure check of run validation (design.md section 9, Reconciler): at least 95 percent of the listings
-    have a title and one of the identity fields the Source's field map provides. A Source without such fields (a
-    feed identified by fingerprint only) needs the title."""
-    mapped = [name for name in IDENTITY_FIELDS if name in config.listing.fields]
-
-    def ok(item: dict[str, Any]) -> bool:
-        return bool(item.get("title")) and (not mapped or any(item.get(name) for name in mapped))
-
-    return not listed or sum(1 for item in listed if ok(item)) >= ratio * len(listed)
-
-
-def verification_batch(memberships: list[Membership], recent_runs: int, interval_s: float) -> dict[str, Any]:
-    """The size of one run's rolling verification batch (design.md section 9, Rolling description verification).
-
-    ``batch = ceil(active / runs_per_interval)``. ``runs_per_interval`` scales the verification runs that executed
-    in the last 7 days, plus this one, to the verification interval; the configured schedule is not used, because
-    it may never run while the server is off (Requirement 26.5).
-    """
-    active = sum(1 for m in memberships if m.status == "active")
-    runs_7d = max(0, recent_runs) + 1
-    runs_per_interval = max(1, math.floor(runs_7d * interval_s / WEEK_S))
-    return {"active": active, "runs_7d": runs_7d, "runs_per_interval": runs_per_interval,
-            "batch": math.ceil(active / runs_per_interval) if active else 0}
-
-
-def oldest_first(observations: list[Observation], batch: int, now: Any) -> list[Observation]:
-    """The ``batch`` observed active memberships with the oldest ``next_verification_at`` (never verified first)."""
-    pool = [o for o in observations if o.membership is not None and o.membership.status == "active"]
-    pool.sort(key=lambda o: (o.membership.next_verification_at is not None,  # type: ignore[union-attr]
-                             o.membership.next_verification_at or now, str(o.membership.id)))  # type: ignore[union-attr]
-    return pool[:max(0, batch)]
-
-
-def achievable_interval_s(active: int, verified: int, runs_7d: int) -> float | None:
-    """Seconds needed to verify every active membership at this run's verified count and the executed run rate
-    (``runs_7d`` runs per 7 days). ``None``: no description could be verified, so the interval is unbounded."""
-    if active <= 0:
-        return 0.0
-    if verified <= 0 or runs_7d <= 0:
-        return None
-    return active / (verified * runs_7d / 7) * 86400
-
-
-def verification_statistics(active: int, verified: int, runs_7d: int, interval_s: float, backlog: int,
-                            **extra: Any) -> dict[str, Any]:
-    """``scan_statistics.verification`` (Requirements 26.5 and 26.6): the CEO reports a gap when the achievable
-    interval is longer than the target interval."""
-    achievable = achievable_interval_s(active, verified, runs_7d)
-    return {"target_interval": interval_s, "achievable_interval": achievable, "backlog": backlog,
-            "active": active, "verified": verified, "runs_7d": runs_7d,
-            "gap": achievable is None or achievable > interval_s, **extra}
-
-
-def performed_operations(run_now: list[str], *, complete: bool, incremental: bool, suspect: bool,
-                         verification_errors: bool) -> set[str]:
-    """The operations a run performed and validated (design.md section 3, Operation compatibility). Anything else
-    in the task carries over at completion.
-
-    A suspect run performs discovery only and queues an expiration verification. The verification (a complete
-    re-scan with sampled detail pages) ends the check: absences apply when the drop is confirmed or gone; when it
-    stays unconfirmed, no absence applies and the Source is reported, but the check is not repeated until the next
-    scheduled reconciliation (Requirement 25.6).
-    """
-    performed: set[str] = set()
-    if complete or incremental:
-        performed.add("discover")
-    if complete and (not suspect or "verify_expiration" in run_now):
-        performed.add("reconcile")
-        if "initial_full" in run_now:
-            performed.add("initial_full")
-    if complete and "verify_expiration" in run_now:
-        performed.add("verify_expiration")
-    if "verify_descriptions" in run_now and (complete or incremental) and not verification_errors:
-        performed.add("verify_descriptions")
-    return performed
 
 
 async def read_descriptions(fetcher: HttpFetcher, config: SourceConfig, targets: list[Observation],
@@ -282,16 +174,7 @@ async def read_descriptions(fetcher: HttpFetcher, config: SourceConfig, targets:
                     markup = parse_description(config.description, await render(url))
                     results[index] = Described(markup)
                     return
-                # Conditional request for a known description whose listing is unchanged (signals 5 and 6, and
-                # rolling verification, Requirement 26.3). A changed listing needs the description text itself.
-                member = obs.membership if obs.status == "matched" and obs.membership is not None \
-                    and obs.membership.listing_hash == obs.listing_hash else None
-                result = await fetcher.get(url, access=access, max_bytes=max_bytes, stats=stats,
-                                           etag=member.etag if member else None,
-                                           last_modified=member.http_last_modified if member else None)
-                if result.not_modified and member is not None:
-                    results[index] = Described(None, member.etag, member.http_last_modified, not_modified=True)
-                    return
+                result = await fetcher.get(url, access=access, max_bytes=max_bytes, stats=stats)
                 markup = parse_description(config.description, result.body)
             except FetchError as exc:
                 if exc.kind in THROTTLED:
@@ -305,6 +188,12 @@ async def read_descriptions(fetcher: HttpFetcher, config: SourceConfig, targets:
 
     await asyncio.gather(*(one(i, o) for i, o in enumerate(targets)))
     return results, errors
+
+
+def review_ids(source_id: uuid.UUID, obs: Observation) -> tuple[uuid.UUID, uuid.UUID]:
+    conflict = ",".join(obs.evidence.get("conflicting_jobs", []))
+    seed = f"{source_id}|{obs.occurrence_key}|{conflict}"
+    return uuid.uuid5(REVIEW_NAMESPACE, f"job|{seed}"), uuid.uuid5(REVIEW_NAMESPACE, f"membership|{seed}")
 
 
 def build_captures(source_id: uuid.UUID, targets: list[Observation], described: dict[int, Described],
@@ -324,10 +213,6 @@ def build_captures(source_id: uuid.UUID, targets: list[Observation], described: 
         if body is None:  # the description could not be read; the listing was still observed
             if obs.status == "matched":
                 unchanged.append(obs)
-            continue
-        if body.not_modified and obs.membership is not None:  # 304: the stored description still holds
-            counts["unchanged"] += 1
-            refreshed.append(Refresh(obs, obs.membership.description_hash or "", body.etag, body.last_modified))
             continue
         normalized = normalize_description(body.markup, boilerplate)
         digest = description_hash(normalized)
@@ -384,10 +269,7 @@ def choose_mode(source: dict[str, Any], config: SourceConfig, operations: set[st
     sorting (Types 1 and 2) and a usable checkpoint; otherwise the run reads the complete listing."""
     strategy = source_strategy(source, config)
     checkpoint = (source["previous_checkpoint"] or {}).get("incremental")
-    # An expiration verification re-runs the complete listing scan (design.md section 9, Reconciler).
-    # Rolling verification takes the oldest-verified active jobs of the whole Source, so it reads the complete
-    # listing too (Requirement 26.1).
-    complete_ops = {"initial_full", "reconcile", "verify_expiration", "verify_descriptions"} & operations
+    complete_ops = {"initial_full", "reconcile"} & operations
     if strategy == 1:
         usable = checkpoint if (checkpoint or {}).get("type") == 1 and checkpoint.get("field") == config.sort_field \
             else None
@@ -419,9 +301,11 @@ def _incremental_checkpoint(mode: ScanMode, config: SourceConfig, defaults: Any,
     """The next incremental checkpoint of a validated run (Requirements 12, 13.5, 15.2 and 24.2)."""
     if mode.strategy == 1 and mode.rule is not None:
         return mode.rule.next_checkpoint() if mode.incremental else (
-            None if mode.rule.drift else dated_checkpoint(items, config.sort_field))
-    if mode.strategy == 2 and mode.rule is not None:
-        return mode.rule.next_checkpoint() if mode.incremental else (
+    strategy = source_strategy(source, config)
+    # An expiration verification re-runs the complete listing scan (design.md section 9, Reconciler).
+    complete_ops = {"initial_full", "reconcile", "verify_expiration"} & operationsncremental")
+    # An expiration verification re-runs the complete listing scan (design.md section 9, Reconciler).
+    complete_ops = {"initial_full", "reconcile", "verify_expiration"} & operationsl else (
             None if mode.rule.drift else undated_checkpoint(items, defaults.type2.k_store))
     if mode.strategy == 4 and config.sync is not None:
         return next_sync_checkpoint(config.sync, outcome.pages, started_at)
@@ -532,17 +416,12 @@ async def _scan(ctx: TaskContext, services: ScanServices, source: dict[str, Any]
         memberships = await load_memberships(conn, source["id"])
         company_keys = await load_company_keys(conn, source["company_id"], pairs)
         values = await load_system_config(conn)
-        # Rolling verification is sized from the verification runs that actually executed (Requirement 26.5).
         recent_runs = int((await conn.execute(text(
             "SELECT count(*) FROM runs WHERE source_id = :s AND execution_status IN ('fully_processed', "
-            "'extracted_pending_enrichment') AND ended_at > clock_timestamp() - interval '7 days' "
-            "AND performance_metrics ? 'verification'"), {"s": source["id"]})).scalar_one())
+            "'extracted_pending_enrichment') AND ended_at > clock_timestamp() - interval '7 days'"),
+            {"s": source["id"]})).scalar_one())
     options = dict(company_id=source["company_id"], fingerprint_fields=identity.fingerprint_fields,
-                   url_allowlist=identity.url_param_allowlist, denylist=denylist, platform=identity.platform,
-                   source_id=source["id"])
-    if config.description.source == "listing":  # identical-looking listings keep their own jobs by content
-        options["content_digest"] = lambda item: description_hash(normalize_description(item.get("description"),
-                                                                                       config.boilerplate))
+                   url_allowlist=identity.url_param_allowlist, denylist=denylist, platform=identity.platform)
     result = match(items, memberships, company_keys, **options)
     if any(o.status == "new" for o in result.observations):  # similarity review needs recent closed jobs
         async with ctx.engine.connect() as conn:
@@ -554,16 +433,17 @@ async def _scan(ctx: TaskContext, services: ScanServices, source: dict[str, Any]
     targets, unchanged, adopted = select_targets(result.observations, config, read_all=read_all or delta)
     # Rolling description verification (Requirement 26): the oldest-verified memberships of this run's listings.
     interval = source["verification_interval"] or values.default_verification_interval
-    verify: list[Observation] = []
-    plan_verification = verification_batch(memberships, recent_runs, interval.total_seconds()) \
-        if "verify_descriptions" in run_now else None
-    if plan_verification is not None and config.description.source != "listing":
-        verify = oldest_first(unchanged + [r.obs for r in adopted], plan_verification["batch"], observed_at)
-        for obs in verify:
-            obs.evidence["signal"] = "rolling_verification"
+    verify, batch = [], 0
+    if "verify_descriptions" in run_now and config.description.source != "listing":
+        active = sum(1 for m in memberships if m.status == "active")
+        runs_per_interval = max(1, math.floor(recent_runs * interval.total_seconds() / (7 * 86400)))
+        batch = math.ceil(active / runs_per_interval)
+        pool = sorted((o for o in unchanged if o.membership is not None and o.membership.status == "active"),
+                      key=lambda o: (o.membership.next_verification_at is not None,  # type: ignore[union-attr]
+                                     o.membership.next_verification_at or observed_at))  # type: ignore[union-attr]
+        verify = pool[:batch]
         chosen = {id(o) for o in verify}
         unchanged = [o for o in unchanged if id(o) not in chosen]
-        adopted = [r for r in adopted if id(r.obs) not in chosen]
     # 4. descriptions of new and detectably modified listings only, no transaction open
     render = renderer.render_description if renderer is not None and config.browser \
         and config.browser.render_descriptions else None
@@ -598,50 +478,57 @@ async def _scan(ctx: TaskContext, services: ScanServices, source: dict[str, Any]
     # Run validation (design.md section 9, Reconciler): required fields on 95 percent of listings, and no drop of
     # the observed count beyond the mass-drop threshold against the previous validated reconciliation.
     listed = [item for _, item in items]
-    if (complete or incremental) and not listings_well_formed(listed, config):
-        complete = incremental = False
-        description_errors = [*description_errors, "structural: required fields missing on listings"]
+    structure_ok = not listed or sum(1 for i in listed if i.get("title") and (
+        i.get("url") or i.get("external_job_id") or i.get("platform_job_id"))) >= 0.95 * len(listed)
     previous = ((source["previous_checkpoint"] or {}).get("reconciliation") or {}).get("observed_count")
     suspect = bool(complete and previous and len(listed) < previous * (1 - defaults.mass_drop_threshold))
     confirmation: dict[str, Any] | None = None
     if suspect and "verify_expiration" in run_now:  # the queued expiration verification: sample the absent jobs
         confirmation = await confirm_absences(services.fetcher, result.unmatched_memberships, access, defaults)
         suspect = not confirmation["confirmed"]
-        network()
+    if (complete or incremental) and not structure_ok:
+        complete = incremental = False
+        description_errors = [*description_errors, "structural: required fields missing on listings"]
     coverage = "complete" if complete else "incremental" if incremental else "partial"
     validation = "suspect" if suspect else "valid" if complete or incremental else "invalid"
-    validated_complete = complete and not suspect
-    performed = performed_operations(run_now, complete=complete, incremental=incremental, suspect=suspect,
-                                     verification_errors=bool(verification_errors))
+    # Operations performed and validated by this run (design.md section 3). Anything not performed is carried over
+    # at completion; a suspect run performs discovery only and queues an expiration verification.
+    performed = set()
+    if complete and not suspect:
+        performed = {"discover", "reconcile"}
+    elif complete or incremental:
+        performed = {"discover"}
+    if complete and read_all and not suspect:
+        performed.add("initial_full")
+    if suspect and "verify_expiration" in run_now:  # verified once, still unconfirmed: reported, not repeated
+        performed |= {"reconcile", "verify_expiration"}
+    elif confirmation is not None:
+        performed.add("verify_expiration")
+    if verify and not verification_errors and (complete or incremental):
+        performed.add("verify_descriptions")
     fields.update(new_jobs_count=counts["new"], modified_jobs_count=counts["modified"],
                   unchanged_jobs_count=len(unchanged) + len(refreshed), duplicate_jobs_count=result.duplicates,
-                  scan_coverage=coverage, validation_status=validation, validated_complete=validated_complete)
+                  scan_coverage=coverage, validation_status=validation, validated_complete=complete and not suspect)
     metrics.update(linked=counts["linked"], review=counts["review"], refreshed=len(refreshed),
                    description_requests=len(targets) if config.description.source != "listing" else 0,
                    description_errors=description_errors[:20], absent_memberships=len(result.unmatched_memberships),
                    group_reviews=len(result.group_reviews))
-    statistics: dict[str, Any] = {}
-    if plan_verification is not None and (complete or incremental):
-        checked = len(verify) - len(verification_errors) if config.description.source != "listing" else sum(
-            1 for o in result.observations if o.membership is not None and o.membership.status == "active")
-        done = {id(o.membership) for o in verify}
-        backlog = sum(1 for m in memberships if m.status == "active" and id(m) not in done
-                      and (m.next_verification_at is None or m.next_verification_at <= observed_at))
-        metrics["verification"] = {**plan_verification, "verified": checked, "errors": verification_errors[:10]}
-        statistics["verification"] = verification_statistics(
-            plan_verification["active"], checked, plan_verification["runs_7d"], interval.total_seconds(), backlog,
-            run_id=ctx.claim.run_id, at=observed_at.isoformat())
+    if verify or "verify_descriptions" in run_now:
+        active = sum(1 for m in memberships if m.status == "active")
+        per_day = max(recent_runs / 7, 1e-9)
+        achieved = len(verify) - len(verification_errors)
+        overdue = sum(1 for m in memberships if m.status == "active" and m.next_verification_at is not None
+                      and m.next_verification_at < observed_at)
+        metrics["verification"] = {
+            "batch": batch, "verified": achieved, "errors": verification_errors[:10],
+            "target_interval_s": interval.total_seconds(),
+            "achievable_interval_s": (active / (achieved * per_day) * 86400) if achieved else None,
+            "backlog": overdue, "runs_last_7_days": recent_runs}
     if confirmation is not None:
         metrics["expiration_verification"] = confirmation
-    if suspect:  # reported by the CEO until a validated complete run (Requirement 25.6)
-        statistics["suspect"] = {"run_id": ctx.claim.run_id, "at": observed_at.isoformat(), "observed": len(listed),
-                                 "previous": previous, "verified": confirmation is not None,
-                                 "confirmation": confirmation}
-    elif validated_complete:
-        statistics["suspect"] = None
     validated = (complete or incremental) and not suspect
     checkpoint: dict[str, Any] = {}
-    if validated_complete:
+    if complete and not suspect:
         checkpoint["reconciliation"] = {"run_id": ctx.claim.run_id, "completed_at": observed_at.isoformat(),
                                         "observed_count": len(items)}
     if validated:  # the incremental checkpoint is separate from the reconciliation one (24.2, 24.3)
@@ -656,25 +543,20 @@ async def _scan(ctx: TaskContext, services: ScanServices, source: dict[str, Any]
                     and m.status in ("active", "missing") and m.id not in seen]
         metrics["reported_deletions"] = len(deleted)
     closed = {m for m, _ in closures}
-    # An unresolved identity changes no absence state (Requirement 25.5): a job that a review record of this run
-    # points to may be the listing in review, so it counts no absence until the review is resolved.
-    unresolved = {job for o in result.observations if o.status == "review" for job in o.evidence.get(
-        "conflicting_jobs", [])}
     reconcile_plan = None
-    if validated_complete:  # the Reconciler runs only for a validated complete run (Requirements 25.2 and 25.5)
+    if complete or incremental:
         reconcile_plan = ReconcilePlan(
             observed=[o.membership for o in result.observations if o.membership is not None],
-            absent=[m for m in result.unmatched_memberships if m.id not in closed and str(m.job_id) not in unresolved],
-            group_reviews=result.group_reviews,
+            absent=[m for m in result.unmatched_memberships if m.id not in closed] if complete and not suspect else [],
+            group_reviews=result.group_reviews if complete and not suspect else [],
             missing_threshold=int(source["missing_threshold"] or values.default_missing_threshold),
-            apply_absence=True)
+            apply_absence=complete and not suspect)
     plan = ScanPlan(source=source, company_id=source["company_id"], run_id=ctx.claim.run_id or 0,
                     observed_at=observed_at, captures=captures, unchanged=unchanged, refreshed=refreshed,
-                    coverage=coverage, validated_complete=validated_complete, performed=performed,
+                    coverage=coverage, validated_complete=complete and not suspect, performed=performed,
                     run_fields=fields, cache_entries=scanner.new_cache_entries, checkpoint=checkpoint,
                     closures=closures, reconcile=reconcile_plan, suspect=suspect,
-                    queue_expiration_verification=suspect and "verify_expiration" not in run_now,
-                    statistics=statistics, verification_interval_s=interval.total_seconds(),
+                    verification_interval_s=interval.total_seconds(),
                     sorting_drift={"reason": drift, "run_id": ctx.claim.run_id, "at": observed_at.isoformat()}
                     if drift and mode.strategy in (1, 2) else None,
                     last_seen_granularity_s=defaults.last_seen_granularity_s, chunk_rows=defaults.persist_chunk_rows,
@@ -684,7 +566,6 @@ async def _scan(ctx: TaskContext, services: ScanServices, source: dict[str, Any]
     if out_of_time:  # max_task_duration: commit the finished work, end partial, carry the Occurrences over
         metrics["time_budget_reached"] = True
         plan.checkpoint, plan.closures, plan.coverage, plan.reconcile = {}, [], "partial", None
-        plan.statistics, plan.queue_expiration_verification = {}, False
         failure = Failure("max_task_duration reached; remaining work carried over", mode="carry_over")
     elif not (complete or incremental):  # keep what was observed, advance nothing, retry (Requirement 24.5)
         reason = description_errors[0] if description_errors else f"listing scan incomplete: {outcome.end_reason}"
